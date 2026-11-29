@@ -19,7 +19,7 @@ on:
         type: string
         default: main
       test_policy:
-        description: 'Also build five VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit); needs keep_binaries'
+        description: 'Also build six VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad); needs keep_binaries'
         required: false
         type: boolean
         default: false
@@ -144,7 +144,7 @@ jobs:
           log="$RUNNER_TEMP/build.log"
           vm="$RUNNER_TEMP/vmpack"
           mkdir -p "$vm"
-          for variant in good bad audit doh dohaudit; do
+          for variant in good bad audit doh dohaudit dohbad; do
             d="$RUNNER_TEMP/vmcfg-$variant"
             mkdir -p "$d"
             printf 'notepad\n' > "$d/whitelist.txt"
@@ -153,12 +153,12 @@ jobs:
             mode=enforce
             update='C:\\voidcore-test\\voidcore-service.exe'
             ps='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-            [ "$variant" = bad ] && update='C:\\nonexistent\\updater.exe'
+            case "$variant" in bad|dohbad) update='C:\\nonexistent\\updater.exe';; esac
             [ "$variant" = audit ] && mode=audit
-            # the DNS-over-HTTPS variants: a documentation-range resolver and a made-up template, nothing real
+            # the DNS-over-HTTPS variants: the test VM's host (10.0.2.2) as the resolver and a made-up name, nothing real
             res='"10.0.2.3"'; tpl=''; blk='"1.1.1.1","8.8.8.8"'
-            case "$variant" in doh|dohaudit)
-              res='"198.18.0.53"'; tpl=',"doh_template":"https://doh.example.test/dns-query"'; blk='"198.18.0.53","1.1.1.1","8.8.8.8"';;
+            case "$variant" in doh|dohaudit|dohbad)
+              res='"10.0.2.2"'; tpl=',"doh_template":"https://doh.test:8443/dns-query"';;
             esac
             [ "$variant" = dohaudit ] && mode=audit
             # %s arguments are passed through untouched: neither sed nor ${var//a/b} keeps a doubled backslash, and JSON needs it
