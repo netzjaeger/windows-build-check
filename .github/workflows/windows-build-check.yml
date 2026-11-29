@@ -19,7 +19,7 @@ on:
         type: string
         default: main
       test_policy:
-        description: 'Also build three VM test variants of the service with a test firewall policy baked in (good, bad, audit); needs keep_binaries'
+        description: 'Also build five VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit); needs keep_binaries'
         required: false
         type: boolean
         default: false
@@ -144,7 +144,7 @@ jobs:
           log="$RUNNER_TEMP/build.log"
           vm="$RUNNER_TEMP/vmpack"
           mkdir -p "$vm"
-          for variant in good bad audit; do
+          for variant in good bad audit doh dohaudit; do
             d="$RUNNER_TEMP/vmcfg-$variant"
             mkdir -p "$d"
             printf 'notepad\n' > "$d/whitelist.txt"
@@ -155,8 +155,14 @@ jobs:
             ps='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
             [ "$variant" = bad ] && update='C:\\nonexistent\\updater.exe'
             [ "$variant" = audit ] && mode=audit
+            # the DNS-over-HTTPS variants: a documentation-range resolver and a made-up template, nothing real
+            res='"10.0.2.3"'; tpl=''; blk='"1.1.1.1","8.8.8.8"'
+            case "$variant" in doh|dohaudit)
+              res='"198.18.0.53"'; tpl=',"doh_template":"https://doh.example.test/dns-query"'; blk='"198.18.0.53","1.1.1.1","8.8.8.8"';;
+            esac
+            [ "$variant" = dohaudit ] && mode=audit
             # %s arguments are passed through untouched: neither sed nor ${var//a/b} keeps a doubled backslash, and JSON needs it
-            printf '{"v":1,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":["10.0.2.3"],"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":["1.1.1.1","8.8.8.8"],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$mode" "$update" "$ps" > "$d/windows-policy.json"
+            printf '{"v":1,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":[%s]%s,"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":[%s],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$mode" "$res" "$tpl" "$update" "$ps" "$blk" > "$d/windows-policy.json"
             VOIDCORE_CONFIG_DIR="$d" cargo build --locked --release -p voidcore-service --target-dir target-vm >> "$log" 2>&1 || { echo "vm variant $variant: build FAILED"; exit 1; }
             cp target-vm/release/voidcore-service.exe "$vm/voidcore-service-vm-$variant.exe"
             echo "vm variant $variant: built"
