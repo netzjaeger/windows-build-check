@@ -1,0 +1,275 @@
+name: Windows build check (private sources)
+
+# This repository is public and holds only this file. The sources and the build scripts are in two PRIVATE repositories, read with a
+# read-only token that exists only in the `private-build` environment (it needs your approval per run, and only for runs on main).
+#
+# PUBLIC LOGS: anyone can read this run's log, and compiler errors print source lines. So nothing from the build is ever printed:
+# all of it goes to a file, the log shows only exit codes and counts, and the full log is uploaded ENCRYPTED with a key that only you
+# hold (secret LOG_KEY). Decrypt it locally:
+#   openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in build.log.enc -pass env:LOG_KEY
+#
+# Nothing is published or deployed from here, there is no signing secret (a throwaway key signs), and only a manual start works.
+
+on:
+  workflow_dispatch:
+    inputs:
+      code_ref:
+        description: 'Branch or tag of the code repo to build (default main), to test a change before it is merged'
+        required: false
+        type: string
+        default: main
+      vault_ref:
+        description: 'Branch of the build repo (pins, scripts) to use (default main), to test a pin change before it is merged'
+        required: false
+        type: string
+        default: main
+      test_policy:
+        description: 'Also build six VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad); needs keep_binaries'
+        required: false
+        type: boolean
+        default: false
+      keep_binaries:
+        description: 'Also keep the built programs, encrypted with LOG_KEY, as a one-day artifact (for a VM test)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-build
+  cancel-in-progress: false
+
+env:
+  VAULT_REPO: netzjaeger/Secure-Armory
+  SOURCE_REPO: netzjaeger/Omnishield
+  # Link the C runtime statically: a clean Windows has no vcruntime140.dll, and a program that needs it does not even start.
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  build:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: private-build
+    env:
+      LOG_KEY: ${{ secrets.LOG_KEY }}
+    steps:
+      - name: Require the log key (without it the log could not be kept safely)
+        shell: bash
+        run: '[ -n "$LOG_KEY" ] || { echo "::error::secret LOG_KEY is not set in the private-build environment"; exit 1; }'
+
+      - name: Check out the build repo (private)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.VAULT_REPO }}
+          ref: ${{ inputs.vault_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_READ_PAT }}
+          path: vault
+          persist-credentials: false
+
+      - name: Check out the code (private)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.code_ref || 'main' }}
+          token: ${{ secrets.PRIVATE_READ_PAT }}
+          path: code-src
+          sparse-checkout: voidcore
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (official archive, sha256 checked)
+        shell: bash
+        run: |
+          version="$(sed -n 's/^RUST_VERSION=//p' vault/pins/rust-builder.env)"
+          bash vault/.github/scripts/install-rust-windows.sh "$version" "$RUNNER_TEMP/rust"
+
+      - name: Put the frozen dependency lock in place
+        shell: bash
+        run: bash vault/.github/scripts/place-voidcore-pins.sh code-src vault/pins/voidcore
+
+      - name: Test and build (quiet, everything goes to the encrypted log)
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          {
+            rustc --version
+            cargo test --locked -p voidcore-shared -p release-signer
+            cargo build --locked --workspace --release --exclude installer-builder
+          } > "$log" 2>&1 && rc=0 || rc=$?
+          echo "test and build exit code: $rc"
+          echo "test suites ok: $(grep -c '^test result: ok' "$log"), failed: $(grep -c '^test result: FAILED' "$log")"
+          exit $rc
+
+      - name: Self-test on Windows (quiet, read-only apart from one firewall rule it removes again)
+        timeout-minutes: 8
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          cargo build --locked --release -p voidcore-service --features selftest --target-dir target-selftest >> "$log" 2>&1 && brc=0 || brc=$?
+          echo "selftest build exit code: $brc"
+          [ $brc -eq 0 ] || exit $brc
+          out="$RUNNER_TEMP/selftest.txt"
+          target-selftest/release/voidcore-service.exe --selftest > "$out" 2>&1 && src=0 || src=$?
+          cat "$out" >> "$log"
+          echo "selftest exit code: $src"
+          grep -E '^SELFTEST ' "$out" || echo "SELFTEST produced no summary"
+          # only the NAMES of checks that failed or were skipped are shown here; the reasons are in the encrypted log
+          grep -E '^(FAIL|SKIP) ' "$out" | cut -d: -f1 || true
+          rm -f "$out"
+          exit $src
+
+      - name: Installer end to end on the runner (quiet; only check names are shown)
+        timeout-minutes: 10
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          mkdir -p tools/installer-builder/payloads
+          cp target/release/voidcore-service.exe target/release/voidcore-gui.exe tools/installer-builder/payloads/
+          cargo build --locked --release -p installer-builder --features bundled --target-dir target-setup >> "$log" 2>&1 && brc=0 || brc=$?
+          echo "installer build exit code: $brc"
+          [ $brc -eq 0 ] || exit $brc
+          setup="$PWD/target-setup/release/voidcore-setup.exe"
+          out="$RUNNER_TEMP/setup.txt"; : > "$out"
+          ok=0; bad=""
+          chk()  { n="$1"; shift; if "$@" >> "$out" 2>&1; then ok=$((ok+1)); else bad="$bad [$n]"; fi; }
+          chkn() { n="$1"; shift; if "$@" >> "$out" 2>&1; then bad="$bad [$n]"; else ok=$((ok+1)); fi; }
+          lock_no()  { echo no | "$setup" lock-admin; }
+          lock_yes() { echo LOCK | "$setup" lock-admin; }
+          bin='/c/Program Files/VoidCore'
+          chkn "lock-admin without the typed confirmation fails" lock_no
+          chkn "...and creates no account" net user VoidCoreAdmin
+          chk  "install --no-start" "$setup" install --no-start
+          chk  "both programs are in Program Files" test -f "$bin/voidcore-service.exe" -a -f "$bin/voidcore-gui.exe"
+          "$setup" status > "$RUNNER_TEMP/status.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/status.txt" >> "$out"
+          chk  "status: the service is installed, stopped" grep -q 'service: Stopped' "$RUNNER_TEMP/status.txt"
+          chk  "status: both directories have the protected ACL (SYSTEM, Administrators full; users read)" test "$(grep -c -E 'FA;;;SY\)\(A;OICI;FA;;;BA\)\(A;OICI;(FRFX|0x1200a9);;;BU\)' "$RUNNER_TEMP/status.txt")" -eq 2
+          sc.exe qc VoidCoreDaemon > "$RUNNER_TEMP/qc.txt" 2>&1 || true
+          sc.exe qfailure VoidCoreDaemon > "$RUNNER_TEMP/qf.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/qc.txt" "$RUNNER_TEMP/qf.txt" >> "$out"
+          chk  "the service path is QUOTED (no unquoted-path hole under Program Files)" grep -q -F '"C:\Program Files\VoidCore\voidcore-service.exe"' "$RUNNER_TEMP/qc.txt"
+          chk  "the service starts automatically as LocalSystem" grep -q -E 'AUTO_START' "$RUNNER_TEMP/qc.txt"
+          chk  "...as LocalSystem" grep -q -i 'LocalSystem' "$RUNNER_TEMP/qc.txt"
+          chk  "the service restarts if it fails" grep -q 'RESTART' "$RUNNER_TEMP/qf.txt"
+          chk  "the Start Menu shortcut exists" test -f '/c/ProgramData/Microsoft/Windows/Start Menu/Programs/VoidCore/VoidCore.lnk'
+          chk  "installing again (an update in place) works" "$setup" install --no-start
+          chk  "lock-admin with the typed confirmation creates the keeper" lock_yes
+          chk  "...the account exists" net user VoidCoreAdmin
+          chk  "...it is an administrator" bash -c "net localgroup Administrators | grep -q VoidCoreAdmin"
+          chk  "...running it again is harmless" lock_yes
+          net user VoidCoreAdmin /delete >> "$out" 2>&1 || true
+          chk  "uninstall --purge" "$setup" uninstall --purge
+          chkn "...the service is gone" sc.exe query VoidCoreDaemon
+          chkn "...the program directory is gone" test -d "$bin"
+          chkn "...the data directory is gone" test -d /c/ProgramData/VoidCore
+          chkn "...the shortcut is gone" test -f '/c/ProgramData/Microsoft/Windows/Start Menu/Programs/VoidCore/VoidCore.lnk'
+          cat "$out" >> "$log"
+          echo "installer end to end: $ok checks ok; failed:${bad:- none}"
+          rm -f "$out"
+          [ -z "$bad" ]
+
+      - name: Check that no program needs the Visual C++ runtime
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          bad=0
+          for f in target/release/voidcore-service.exe target/release/voidcore-gui.exe target-selftest/release/voidcore-service.exe target-setup/release/voidcore-setup.exe; do
+            if grep -q -a -i 'vcruntime140' "$f"; then echo "needs VCRUNTIME140: $(basename "$f")"; bad=1; fi
+          done
+          [ $bad -eq 0 ] && echo "static C runtime: ok (no VCRUNTIME140 import)"
+          exit $bad
+
+      - name: Sign with a throwaway key (quiet)
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          target/release/release-signer.exe sign --ephemeral 1 target/release/voidcore-service.exe target/release/voidcore-gui.exe >> "$log" 2>&1 \
+            && echo "signing: ok" || { echo "signing: FAILED"; exit 1; }
+          echo "signature files: $(ls target/release/*.sig | wc -l)"
+
+      - name: Build the VM test variants of the service (test policy baked in, quiet)
+        if: ${{ inputs.test_policy }}
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          vm="$RUNNER_TEMP/vmpack"
+          mkdir -p "$vm"
+          for variant in good bad audit doh dohaudit dohbad; do
+            d="$RUNNER_TEMP/vmcfg-$variant"
+            mkdir -p "$d"
+            printf 'notepad\n' > "$d/whitelist.txt"
+            printf 'blocked.example\n' > "$d/blocklist.txt"
+            printf 'Example Corp\n' > "$d/trusted-publishers.txt"
+            mode=enforce
+            update='C:\\voidcore-test\\voidcore-service.exe'
+            ps='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+            case "$variant" in bad|dohbad) update='C:\\nonexistent\\updater.exe';; esac
+            [ "$variant" = audit ] && mode=audit
+            # the DNS-over-HTTPS variants: the test VM's host (10.0.2.2) as the resolver and a made-up name, nothing real
+            res='"10.0.2.3"'; tpl=''; blk='"1.1.1.1","8.8.8.8"'
+            case "$variant" in doh|dohaudit|dohbad)
+              res='"10.0.2.2"'; tpl=',"doh_template":"https://doh.test:8443/dns-query"';;
+            esac
+            [ "$variant" = dohaudit ] && mode=audit
+            # %s arguments are passed through untouched: neither sed nor ${var//a/b} keeps a doubled backslash, and JSON needs it
+            printf '{"v":1,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":[%s]%s,"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":[%s],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$mode" "$res" "$tpl" "$update" "$ps" "$blk" > "$d/windows-policy.json"
+            VOIDCORE_CONFIG_DIR="$d" cargo build --locked --release -p voidcore-service --target-dir target-vm >> "$log" 2>&1 || { echo "vm variant $variant: build FAILED"; exit 1; }
+            cp target-vm/release/voidcore-service.exe "$vm/voidcore-service-vm-$variant.exe"
+            cp target-vm/release/voidcore-service.exe tools/installer-builder/payloads/voidcore-service.exe
+            cp target/release/voidcore-gui.exe tools/installer-builder/payloads/voidcore-gui.exe
+            cargo build --locked --release -p installer-builder --features bundled --target-dir target-setup-vm >> "$log" 2>&1 || { echo "vm installer $variant: build FAILED"; exit 1; }
+            cp target-setup-vm/release/voidcore-setup.exe "$vm/voidcore-setup-vm-$variant.exe"
+            echo "vm variant $variant: built"
+          done
+
+      - name: Keep the built programs for a VM test (encrypted, one day)
+        if: ${{ inputs.keep_binaries }}
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          pack="$RUNNER_TEMP/pack"
+          mkdir -p "$pack"
+          cp target/release/voidcore-service.exe target/release/voidcore-gui.exe "$pack/"
+          cp target-selftest/release/voidcore-service.exe "$pack/voidcore-service-selftest.exe"
+          cp target-setup/release/voidcore-setup.exe "$pack/"
+          [ -d "$RUNNER_TEMP/vmpack" ] && cp "$RUNNER_TEMP"/vmpack/*.exe "$pack/"
+          # relative paths: GNU tar reads "D:\a\_temp\x.tar" as a file on a remote host called "D"
+          cd "$RUNNER_TEMP"
+          tar -cf pack.tar -C pack .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in pack.tar -out binaries.tar.enc -pass env:LOG_KEY
+          rm -rf pack pack.tar
+          echo "encrypted programs: $(wc -c < binaries.tar.enc) bytes"
+
+      - name: Encrypt the log
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          [ -f "$log" ] && openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in "$log" -out "$RUNNER_TEMP/build.log.enc" -pass env:LOG_KEY
+          rm -f "$log"
+          ls "$RUNNER_TEMP"/build.log.enc >/dev/null 2>&1 && echo "encrypted log: $(wc -c < "$RUNNER_TEMP/build.log.enc") bytes" || echo "no log was written"
+
+      - name: Upload the encrypted programs (one day)
+        if: ${{ inputs.keep_binaries }}
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: binaries-encrypted
+          path: ${{ runner.temp }}/binaries.tar.enc
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Keep the encrypted log for three days
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: build-log-encrypted
+          path: ${{ runner.temp }}/build.log.enc
+          retention-days: 3
+          if-no-files-found: ignore
