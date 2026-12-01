@@ -24,7 +24,7 @@ on:
         type: string
         default: main
       test_policy:
-        description: 'Also build six VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad); needs keep_binaries'
+        description: 'Also build nine VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad, wdacaudit, wdacenforce, wdacbad); needs keep_binaries'
         required: false
         type: boolean
         default: false
@@ -201,7 +201,7 @@ jobs:
           log="$RUNNER_TEMP/build.log"
           vm="$RUNNER_TEMP/vmpack"
           mkdir -p "$vm"
-          for variant in good bad audit doh dohaudit dohbad; do
+          for variant in good bad audit doh dohaudit dohbad wdacaudit wdacenforce wdacbad; do
             d="$RUNNER_TEMP/vmcfg-$variant"
             mkdir -p "$d"
             printf 'notepad\n' > "$d/whitelist.txt"
@@ -218,8 +218,18 @@ jobs:
               res='"10.0.2.2"'; tpl=',"doh_template":"https://doh.test:8443/dns-query"';;
             esac
             [ "$variant" = dohaudit ] && mode=audit
+            # the App Control variants: the firewall part stays in AUDIT mode (it changes nothing), so the only change on the machine is the
+            # App Control policy. The policies are the checked-in test files built on Windows by Build-WdacPolicy.ps1. wdacbad says audit but
+            # carries the enforcing file: the service must refuse it and load nothing.
+            wdac=''
+            case "$variant" in
+              wdacaudit)   wdac=',"wdac":{"mode":"audit"}';   cp crates/shared/testdata/voidcore-audit.cip "$d/wdac-policy.cip";;
+              wdacenforce) wdac=',"wdac":{"mode":"enforce"}'; cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
+              wdacbad)     wdac=',"wdac":{"mode":"audit"}';   cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
+            esac
+            case "$variant" in wdac*) mode=audit; update='C:\\Program Files\\VoidCore\\voidcore-service.exe';; esac
             # %s arguments are passed through untouched: neither sed nor ${var//a/b} keeps a doubled backslash, and JSON needs it
-            printf '{"v":1,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":[%s]%s,"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":[%s],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$mode" "$res" "$tpl" "$update" "$ps" "$blk" > "$d/windows-policy.json"
+            printf '{"v":1%s,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":[%s]%s,"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":[%s],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$wdac" "$mode" "$res" "$tpl" "$update" "$ps" "$blk" > "$d/windows-policy.json"
             VOIDCORE_CONFIG_DIR="$d" cargo build --locked --release -p voidcore-service --target-dir target-vm >> "$log" 2>&1 || { echo "vm variant $variant: build FAILED"; exit 1; }
             cp target-vm/release/voidcore-service.exe "$vm/voidcore-service-vm-$variant.exe"
             cp target-vm/release/voidcore-service.exe tools/installer-builder/payloads/voidcore-service.exe
