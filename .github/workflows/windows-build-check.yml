@@ -227,7 +227,10 @@ jobs:
               wdacenforce) wdac=',"wdac":{"mode":"enforce"}'; cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
               wdacbad)     wdac=',"wdac":{"mode":"audit"}';   cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
             esac
-            case "$variant" in wdac*) mode=audit; update='C:\\Program Files\\VoidCore\\voidcore-service.exe';; esac
+            # The old process watcher is still in the service and ends any program outside its whitelist. "inprog" (the unsigned test program
+            # that the VM test puts in Program Files\VoidCore) is whitelisted so that a program WDAC allows can finish; the test program in a
+            # user folder is told apart by WDAC's own evidence (the "blocked by Device Guard" exit code, events 3076 and 3077).
+            case "$variant" in wdac*) mode=audit; update='C:\\Program Files\\VoidCore\\voidcore-service.exe'; printf 'notepad\ninprog\n' > "$d/whitelist.txt";; esac
             # %s arguments are passed through untouched: neither sed nor ${var//a/b} keeps a doubled backslash, and JSON needs it
             printf '{"v":1%s,"firewall":{"mode":"%s","default_outbound":"block","dns_service":"Dnscache","dns_resolvers":[%s]%s,"update_program":"%s","update_ports":[443],"allow_programs":[{"path":"%s","ports":[8765]}],"block_remote_ips":[%s],"block_doh_ports":[443],"block_dot_ports":[853],"probe_host":"api.github.com"}}\n' "$wdac" "$mode" "$res" "$tpl" "$update" "$ps" "$blk" > "$d/windows-policy.json"
             VOIDCORE_CONFIG_DIR="$d" cargo build --locked --release -p voidcore-service --target-dir target-vm >> "$log" 2>&1 || { echo "vm variant $variant: build FAILED"; exit 1; }
