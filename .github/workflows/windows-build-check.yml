@@ -193,6 +193,46 @@ jobs:
             && echo "signing: ok" || { echo "signing: FAILED"; exit 1; }
           echo "signature files: $(ls target/release/*.sig | wc -l)"
 
+      - name: App Control policy from the vault's exporter and build step (quiet; runs the release workflow's own step for each mode)
+        if: ${{ inputs.test_policy }}
+        timeout-minutes: 15
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          vault="$GITHUB_WORKSPACE/vault"
+          # the vault's own tests, which include the exporter
+          python3 -I -m unittest discover -s "$vault/shared/tools" >> "$log" 2>&1 && echo "vault tool tests: ok" || { echo "vault tool tests: FAILED"; exit 1; }
+          # the step is cut out of the release workflow, so what runs here is what a release runs
+          step="$RUNNER_TEMP/wdacstep.ps1"
+          awk '/- name: Build the App Control policy/{f=1;next} f&&/^        run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /,"");print}' "$vault/.github/workflows/build-voidcore.yml" > "$step"
+          [ -s "$step" ] || { echo "could not find the App Control step in build-voidcore.yml"; exit 1; }
+          echo "step script: $(wc -l < "$step") lines"
+          bad=""
+          for mode in off audit enforce; do
+            root="$RUNNER_TEMP/wd-$mode"; rm -rf "$root"; mkdir -p "$root/repo" "$root/tmp"
+            cp -r "$vault/shared" "$vault/lists" "$vault/voidcore" "$root/repo/"
+            sed -i "s/^wdac = .*/wdac = $mode/" "$root/repo/voidcore/config/policy.txt"
+            grep -q "^wdac = $mode\$" "$root/repo/voidcore/config/policy.txt" || { echo "wdac $mode: could not set it in policy.txt"; exit 1; }
+            python3 -I "$root/repo/shared/tools/export_voidcore.py" "$root/tmp/voidcore-config" >> "$log" 2>&1 || { echo "wdac $mode: export FAILED"; exit 1; }
+            RUNNER_TEMP="$root/tmp" GITHUB_STEP_SUMMARY="$root/summary.txt" pwsh -NoProfile -File "$step" > "$root/step.txt" 2>&1 && src=0 || src=$?
+            cat "$root/step.txt" >> "$log"
+            cfg="$root/tmp/voidcore-config"
+            if [ -f "$cfg/wdac-policy.cip" ]; then
+              info="cip $(wc -c < "$cfg/wdac-policy.cip") bytes, sha256 $(sha256sum "$cfg/wdac-policy.cip" | cut -c1-16)"
+            else
+              info="no cip"
+            fi
+            VOIDCORE_CONFIG_DIR="$cfg" cargo test --locked -p voidcore-shared > "$root/test.txt" 2>&1 && trc=0 || trc=$?
+            cat "$root/test.txt" >> "$log"
+            echo "wdac $mode: build step exit $src, $info, cargo test exit $trc (ok: $(grep -c '^test result: ok' "$root/test.txt"), failed: $(grep -c '^test result: FAILED' "$root/test.txt"))"
+            [ $src -eq 0 ] && [ $trc -eq 0 ] || bad="$bad $mode"
+            case "$mode" in off) [ ! -f "$cfg/wdac-policy.cip" ] || bad="$bad off-wrote-a-cip";; *) [ -f "$cfg/wdac-policy.cip" ] || bad="$bad $mode-no-cip";; esac
+            # the policy the runner built, kept for a look at it in the VM
+            if [ -f "$cfg/wdac-policy.cip" ]; then mkdir -p "$RUNNER_TEMP/wdacgen"; cp "$cfg/wdac-policy.cip" "$RUNNER_TEMP/wdacgen/wdac-$mode.cip"; cp "$cfg/wdac-policy.xml" "$RUNNER_TEMP/wdacgen/wdac-$mode.xml"; fi
+          done
+          [ -z "$bad" ] && echo "App Control build path: ok" || { echo "App Control build path: FAILED for$bad"; exit 1; }
+
       - name: Build the VM test variants of the service (test policy baked in, quiet)
         if: ${{ inputs.test_policy }}
         shell: bash
@@ -253,6 +293,7 @@ jobs:
           cp target-selftest/release/voidcore-service.exe "$pack/voidcore-service-selftest.exe"
           cp target-setup/release/voidcore-setup.exe "$pack/"
           [ -d "$RUNNER_TEMP/vmpack" ] && cp "$RUNNER_TEMP"/vmpack/*.exe "$pack/"
+          [ -d "$RUNNER_TEMP/wdacgen" ] && cp "$RUNNER_TEMP"/wdacgen/* "$pack/"
           # relative paths: GNU tar reads "D:\a\_temp\x.tar" as a file on a remote host called "D"
           cd "$RUNNER_TEMP"
           tar -cf pack.tar -C pack .
