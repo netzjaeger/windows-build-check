@@ -195,6 +195,9 @@ jobs:
 
       - name: App Control policy from the vault's exporter and build step (quiet; runs the release workflow's own step for each mode)
         if: ${{ inputs.test_policy }}
+        # a policy format the service has not been tested with is refused by design (found 2026-12-03: windows-latest writes format 9, the
+        # tested one is 8); the run goes on so that the VM test pack is still built
+        continue-on-error: true
         timeout-minutes: 15
         shell: bash
         working-directory: code-src/voidcore
@@ -219,7 +222,7 @@ jobs:
             cat "$root/step.txt" >> "$log"
             cfg="$root/tmp/voidcore-config"
             if [ -f "$cfg/wdac-policy.cip" ]; then
-              info="cip $(wc -c < "$cfg/wdac-policy.cip") bytes, sha256 $(sha256sum "$cfg/wdac-policy.cip" | cut -c1-16)"
+              info="cip format $(od -An -tu4 -N4 "$cfg/wdac-policy.cip" | tr -d ' '), $(wc -c < "$cfg/wdac-policy.cip") bytes, sha256 $(sha256sum "$cfg/wdac-policy.cip" | cut -c1-16)"
             else
               info="no cip"
             fi
