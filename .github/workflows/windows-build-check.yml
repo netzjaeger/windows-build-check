@@ -24,7 +24,7 @@ on:
         type: string
         default: main
       test_policy:
-        description: 'Also build nine VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad, wdacaudit, wdacenforce, wdacbad); needs keep_binaries'
+        description: 'Also build nine VM test variants of the service with a test firewall policy baked in (good, bad, audit, doh, dohaudit, dohbad, wdacaudit, wdacenforce, wdacbad, exam); needs keep_binaries'
         required: false
         type: boolean
         default: false
@@ -212,11 +212,16 @@ jobs:
           [ -s "$step" ] || { echo "could not find the App Control step in build-voidcore.yml"; exit 1; }
           echo "step script: $(wc -l < "$step") lines"
           bad=""
-          for mode in off audit enforce; do
+          # A mode ending in -exam is the same with an exam window written into policy.txt (an exam over an ENFORCING policy needs the audit twin).
+          for mode in off audit enforce off-exam audit-exam enforce-exam; do
+            base="${mode%-exam}"
             root="$RUNNER_TEMP/wd-$mode"; rm -rf "$root"; mkdir -p "$root/repo" "$root/tmp"
             cp -r "$vault/shared" "$vault/lists" "$vault/voidcore" "$root/repo/"
-            sed -i "s/^wdac = .*/wdac = $mode/" "$root/repo/voidcore/config/policy.txt"
-            grep -q "^wdac = $mode\$" "$root/repo/voidcore/config/policy.txt" || { echo "wdac $mode: could not set it in policy.txt"; exit 1; }
+            sed -i "s/^wdac = .*/wdac = $base/" "$root/repo/voidcore/config/policy.txt"
+            grep -q "^wdac = $base\$" "$root/repo/voidcore/config/policy.txt" || { echo "wdac $mode: could not set it in policy.txt"; exit 1; }
+            if [ "$base" != "$mode" ]; then
+              printf 'exam_from = 2030-01-01T10:00:00Z\nexam_until = 2030-01-01T11:00:00Z\nexam_user = vcexam\nexam_dns = filter\n' >> "$root/repo/voidcore/config/policy.txt"
+            fi
             python3 -I "$root/repo/shared/tools/export_voidcore.py" "$root/tmp/voidcore-config" >> "$log" 2>&1 || { echo "wdac $mode: export FAILED"; exit 1; }
             RUNNER_TEMP="$root/tmp" GITHUB_STEP_SUMMARY="$root/summary.txt" pwsh -NoProfile -File "$step" > "$root/step.txt" 2>&1 && src=0 || src=$?
             cat "$root/step.txt" >> "$log"
@@ -230,9 +235,26 @@ jobs:
             cat "$root/test.txt" >> "$log"
             echo "wdac $mode: build step exit $src, $info, cargo test exit $trc (ok: $(grep -c '^test result: ok' "$root/test.txt"), failed: $(grep -c '^test result: FAILED' "$root/test.txt"))"
             [ $src -eq 0 ] && [ $trc -eq 0 ] || bad="$bad $mode"
-            case "$mode" in off) [ ! -f "$cfg/wdac-policy.cip" ] || bad="$bad off-wrote-a-cip";; *) [ -f "$cfg/wdac-policy.cip" ] || bad="$bad $mode-no-cip";; esac
+            case "$base" in off) [ ! -f "$cfg/wdac-policy.cip" ] || bad="$bad $mode-wrote-a-cip";; *) [ -f "$cfg/wdac-policy.cip" ] || bad="$bad $mode-no-cip";; esac
+            # the exam window: the spec carries it, the exam blocklist exists, and the audit twin exists exactly when an ENFORCING policy needs it
+            if [ "$base" != "$mode" ]; then
+              grep -q '"exam"' "$cfg/windows-policy.json" || bad="$bad $mode-no-exam-in-spec"
+              [ -s "$cfg/exam-blocklist.txt" ] || bad="$bad $mode-no-exam-blocklist"
+              if [ "$base" = enforce ]; then
+                [ -f "$cfg/wdac-policy-exam.cip" ] || bad="$bad $mode-no-twin"
+                if [ -f "$cfg/wdac-policy-exam.cip" ]; then
+                  cmp -s "$cfg/wdac-policy.cip" "$cfg/wdac-policy-exam.cip" && bad="$bad $mode-twin-is-the-enforcing-file"
+                  echo "wdac $mode: twin cip format $(od -An -tu4 -N4 "$cfg/wdac-policy-exam.cip" | tr -d ' '), $(wc -c < "$cfg/wdac-policy-exam.cip") bytes, sha256 $(sha256sum "$cfg/wdac-policy-exam.cip" | cut -c1-16)"
+                fi
+              else
+                [ ! -f "$cfg/wdac-policy-exam.cip" ] || bad="$bad $mode-unneeded-twin"
+              fi
+            else
+              [ ! -f "$cfg/exam-blocklist.txt" ] && ! grep -q '"exam"' "$cfg/windows-policy.json" || bad="$bad $mode-has-an-exam-without-one-being-set"
+            fi
             # the policy the runner built, kept for a look at it in the VM
             if [ -f "$cfg/wdac-policy.cip" ]; then mkdir -p "$RUNNER_TEMP/wdacgen"; cp "$cfg/wdac-policy.cip" "$RUNNER_TEMP/wdacgen/wdac-$mode.cip"; cp "$cfg/wdac-policy.xml" "$RUNNER_TEMP/wdacgen/wdac-$mode.xml"; fi
+            if [ -f "$cfg/wdac-policy-exam.cip" ]; then mkdir -p "$RUNNER_TEMP/wdacgen"; cp "$cfg/wdac-policy-exam.cip" "$RUNNER_TEMP/wdacgen/wdac-$mode-twin.cip"; cp "$cfg/wdac-policy-exam.xml" "$RUNNER_TEMP/wdacgen/wdac-$mode-twin.xml"; fi
           done
           [ -z "$bad" ] && echo "App Control build path: ok" || { echo "App Control build path: FAILED for$bad"; exit 1; }
 
@@ -244,7 +266,7 @@ jobs:
           log="$RUNNER_TEMP/build.log"
           vm="$RUNNER_TEMP/vmpack"
           mkdir -p "$vm"
-          for variant in good bad audit doh dohaudit dohbad wdacaudit wdacenforce wdacbad; do
+          for variant in good bad audit doh dohaudit dohbad wdacaudit wdacenforce wdacbad exam; do
             d="$RUNNER_TEMP/vmcfg-$variant"
             mkdir -p "$d"
             printf 'notepad\n' > "$d/whitelist.txt"
@@ -269,6 +291,12 @@ jobs:
               wdacaudit)   wdac=',"wdac":{"mode":"audit"}';   cp crates/shared/testdata/voidcore-audit.cip "$d/wdac-policy.cip";;
               wdacenforce) wdac=',"wdac":{"mode":"enforce"}'; cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
               wdacbad)     wdac=',"wdac":{"mode":"audit"}';   cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip";;
+              # the exam variant: firewall ENFORCING (like good) and App Control ENFORCING, with an exam window baked in (2030-01-01 10:00 to
+              # 11:00 UTC, account vcexam): the VM test moves the guest clock to walk through before, cool-off, inside and after the window.
+              # The audit file is the window's twin; the exam list is a name that is NOT in the normal list, so the hosts file shows which one is used.
+              exam)        wdac=',"wdac":{"mode":"enforce"},"exam":{"from":"2030-01-01T10:00:00Z","until":"2030-01-01T11:00:00Z","user":"vcexam","dns":"filter"}'
+                           cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip"; cp crates/shared/testdata/voidcore-audit.cip "$d/wdac-policy-exam.cip"
+                           printf 'exam-blocked.example\n' > "$d/exam-blocklist.txt"; update='C:\\Program Files\\VoidCore\\voidcore-service.exe';;
             esac
             # The old process watcher is still in the service and ends any program outside its whitelist. "inprog" (the unsigned test program
             # that the VM test puts in Program Files\VoidCore) is whitelisted so that a program WDAC allows can finish; the test program in a
