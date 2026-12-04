@@ -220,7 +220,7 @@ jobs:
             sed -i "s/^wdac = .*/wdac = $base/" "$root/repo/voidcore/config/policy.txt"
             grep -q "^wdac = $base\$" "$root/repo/voidcore/config/policy.txt" || { echo "wdac $mode: could not set it in policy.txt"; exit 1; }
             if [ "$base" != "$mode" ]; then
-              printf 'exam_from = 2030-01-01T10:00:00Z\nexam_until = 2030-01-01T11:00:00Z\nexam_user = vcexam\nexam_dns = filter\n' >> "$root/repo/voidcore/config/policy.txt"
+              printf 'exam_from = 2030-01-01T10:00:00Z\nexam_until = 2030-01-01T11:00:00Z\nexam_dns = filter\n' >> "$root/repo/voidcore/config/policy.txt"
             fi
             python3 -I "$root/repo/shared/tools/export_voidcore.py" "$root/tmp/voidcore-config" >> "$log" 2>&1 || { echo "wdac $mode: export FAILED"; exit 1; }
             RUNNER_TEMP="$root/tmp" GITHUB_STEP_SUMMARY="$root/summary.txt" pwsh -NoProfile -File "$step" > "$root/step.txt" 2>&1 && src=0 || src=$?
@@ -266,7 +266,7 @@ jobs:
           log="$RUNNER_TEMP/build.log"
           vm="$RUNNER_TEMP/vmpack"
           mkdir -p "$vm"
-          for variant in good bad audit doh dohaudit dohbad wdacaudit wdacenforce wdacbad exam; do
+          for variant in good bad audit doh dohaudit dohbad wdacaudit wdacenforce wdacbad exam examauto; do
             d="$RUNNER_TEMP/vmcfg-$variant"
             mkdir -p "$d"
             printf 'notepad\n' > "$d/whitelist.txt"
@@ -294,7 +294,8 @@ jobs:
               # the exam variant: firewall ENFORCING (like good) and App Control ENFORCING, with an exam window baked in (2030-01-01 10:00 to
               # 11:00 UTC, account vcexam): the VM test moves the guest clock to walk through before, cool-off, inside and after the window.
               # The audit file is the window's twin; the exam list is a name that is NOT in the normal list, so the hosts file shows which one is used.
-              exam)        wdac=',"wdac":{"mode":"enforce"},"exam":{"from":"2030-01-01T10:00:00Z","until":"2030-01-01T11:00:00Z","user":"vcexam","dns":"filter"}'
+              exam|examauto) u=vcexam; [ "$variant" = examauto ] && u=auto
+                           wdac=',"wdac":{"mode":"enforce"},"exam":{"from":"2030-01-01T10:00:00Z","until":"2030-01-01T11:00:00Z","user":"'"$u"'","dns":"filter"}'
                            cp crates/shared/testdata/voidcore-enforce.cip "$d/wdac-policy.cip"; cp crates/shared/testdata/voidcore-audit.cip "$d/wdac-policy-exam.cip"
                            printf 'exam-blocked.example\n' > "$d/exam-blocklist.txt"; update='C:\\Program Files\\VoidCore\\voidcore-service.exe';;
             esac
