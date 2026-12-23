@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      laptop_build:
+        description: 'Also build the installer for the exam laptop from the build repo real config (policy.txt, lists, App Control policy), no test policy; kept in the encrypted pack, so it needs keep_binaries'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -333,6 +338,45 @@ jobs:
             echo "vm variant $variant: built"
           done
 
+      - name: Build the exam laptop installer from the build repo's real config (quiet)
+        if: ${{ inputs.laptop_build }}
+        timeout-minutes: 30
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          vault="$GITHUB_WORKSPACE/vault"
+          root="$RUNNER_TEMP/laptop"; rm -rf "$root"; mkdir -p "$root/tmp" "$root/out"
+          cfg="$root/tmp/voidcore-config"
+          python3 -I "$vault/shared/tools/export_voidcore.py" "$cfg" >> "$log" 2>&1 || { echo "laptop: export FAILED"; exit 1; }
+          # the App Control step is cut out of the release workflow, so what runs here is what a release runs
+          step="$root/wdacstep.ps1"
+          awk '/- name: Build the App Control policy/{f=1;next} f&&/^        run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /,"");print}' "$vault/.github/workflows/build-voidcore.yml" > "$step"
+          [ -s "$step" ] || { echo "laptop: could not find the App Control step in build-voidcore.yml"; exit 1; }
+          RUNNER_TEMP="$root/tmp" GITHUB_STEP_SUMMARY="$root/summary.txt" pwsh -NoProfile -File "$step" > "$root/step.txt" 2>&1 && src=0 || src=$?
+          cat "$root/step.txt" >> "$log"
+          [ $src -eq 0 ] || { echo "laptop: App Control build step FAILED (exit $src)"; exit 1; }
+          python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); print("laptop: spec firewall mode %s, wdac mode %s, exam window %s" % (s.get("firewall",{}).get("mode"), s.get("wdac",{}).get("mode"), "yes" if s.get("exam") else "no"))' "$cfg/windows-policy.json"
+          if [ -f "$cfg/wdac-policy.cip" ]; then
+            echo "laptop: App Control policy: cip format $(od -An -tu4 -N4 "$cfg/wdac-policy.cip" | tr -d ' '), $(wc -c < "$cfg/wdac-policy.cip") bytes, sha256 $(sha256sum "$cfg/wdac-policy.cip" | cut -c1-16)"
+          else
+            echo "laptop: no App Control policy was built"
+          fi
+          VOIDCORE_CONFIG_DIR="$cfg" cargo test --locked -p voidcore-shared > "$root/test.txt" 2>&1 && trc=0 || trc=$?
+          cat "$root/test.txt" >> "$log"
+          echo "laptop: cargo test exit $trc (ok: $(grep -c '^test result: ok' "$root/test.txt"), failed: $(grep -c '^test result: FAILED' "$root/test.txt"))"
+          [ $trc -eq 0 ] || exit 1
+          VOIDCORE_CONFIG_DIR="$cfg" cargo build --locked --release -p voidcore-service -p voidcore-gui --target-dir target-laptop >> "$log" 2>&1 || { echo "laptop: build FAILED"; exit 1; }
+          cp target-laptop/release/voidcore-service.exe target-laptop/release/voidcore-gui.exe tools/installer-builder/payloads/
+          VOIDCORE_CONFIG_DIR="$cfg" cargo build --locked --release -p installer-builder --features bundled --target-dir target-laptop-setup >> "$log" 2>&1 || { echo "laptop: installer build FAILED"; exit 1; }
+          cp target-laptop-setup/release/voidcore-setup.exe "$root/out/voidcore-setup-laptop.exe"
+          bad=0
+          for f in target-laptop/release/voidcore-service.exe target-laptop/release/voidcore-gui.exe "$root/out/voidcore-setup-laptop.exe"; do
+            if grep -q -a -i 'vcruntime140' "$f"; then echo "laptop: needs VCRUNTIME140: $(basename "$f")"; bad=1; fi
+          done
+          [ $bad -eq 0 ] || exit 1
+          echo "laptop: installer built, $(wc -c < "$root/out/voidcore-setup-laptop.exe") bytes, sha256 $(sha256sum "$root/out/voidcore-setup-laptop.exe" | cut -c1-16), static C runtime ok"
+
       - name: Keep the built programs for a VM test (encrypted, one day)
         if: ${{ inputs.keep_binaries }}
         shell: bash
@@ -344,6 +388,7 @@ jobs:
           cp target-selftest/release/voidcore-service.exe "$pack/voidcore-service-selftest.exe"
           cp target-setup/release/voidcore-setup.exe "$pack/"
           [ -d "$RUNNER_TEMP/vmpack" ] && cp "$RUNNER_TEMP"/vmpack/*.exe "$pack/"
+          [ -d "$RUNNER_TEMP/laptop/out" ] && cp "$RUNNER_TEMP"/laptop/out/*.exe "$pack/"
           [ -d "$RUNNER_TEMP/wdacgen" ] && cp "$RUNNER_TEMP"/wdacgen/* "$pack/"
           # relative paths: GNU tar reads "D:\a\_temp\x.tar" as a file on a remote host called "D"
           cd "$RUNNER_TEMP"
