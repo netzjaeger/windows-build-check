@@ -163,11 +163,30 @@ jobs:
           chk  "...it is an administrator" bash -c "net localgroup Administrators | grep -q VoidCoreAdmin"
           chk  "...running it again is harmless" lock_yes
           net user VoidCoreAdmin /delete >> "$out" 2>&1 || true
+          # --- what `uninstall` must take back: plant what the running service writes, keep a few things of the person's own ---
+          psq() { powershell -NoProfile -NonInteractive -Command "$1"; }
+          hostsf='/c/Windows/System32/drivers/etc/hosts'
+          printf '\n10.9.9.9 keepme.example\n\n# --- VOIDCORE SECURE FOCUS BLOCKLIST ---\n127.0.0.1 blocked.example\n::1 blocked.example\n# --- END VOIDCORE BLOCKLIST ---\n' >> "$hostsf"
+          psq '$ErrorActionPreference="Stop"; foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { $p="HKLM:\SOFTWARE\Policies\$b"; New-Item -Path $p -Force | Out-Null; Set-ItemProperty $p IncognitoModeAvailability 1 -Type DWord; Set-ItemProperty $p DnsOverHttpsMode "secure"; Set-ItemProperty $p DnsOverHttpsTemplates "https://x.example/dns"; Set-ItemProperty $p HomepageLocation "https://example.org"; foreach ($s in "URLBlocklist","URLAllowlist","ExtensionInstallBlocklist","ExtensionInstallAllowlist") { New-Item -Path "$p\$s" -Force | Out-Null; Set-ItemProperty "$p\$s" 1 "x.example" } }' >> "$out" 2>&1 || bad="$bad [plant: browser policies]"
+          psq '$ErrorActionPreference="Stop"; New-NetFirewallRule -DisplayName vcundo-ours -Group VoidCore -Direction Outbound -Action Block -Program C:\vcundo-nowhere.exe | Out-Null; New-NetFirewallRule -DisplayName vcundo-foreign -Group VCForeign -Direction Outbound -Action Block -Program C:\vcundo-nowhere.exe | Out-Null' >> "$out" 2>&1 || bad="$bad [plant: firewall rules]"
+          net user vcundo 'Vc!Undo#2030pw' /add >> "$out" 2>&1 || bad="$bad [plant: account]"
+          net localgroup Administrators vcundo /add >> "$out" 2>&1 || bad="$bad [plant: administrator]"
+          printf '{"window_from":1893492000,"window_until":1893495600,"first_seen":1893326410,"high_water":1893492100,"ended":false,"added_admin":true,"user":"vcundo","logoff_due":0,"logoff_sessions":[],"told_start":false}' > /c/ProgramData/VoidCore/exam-state.json || bad="$bad [plant: exam state]"
+          chk  "(planted) the hosts block, browser policies and the leftover admin are really there" bash -c "grep -q blocked.example '$hostsf' && net localgroup Administrators | grep -q vcundo"
           chk  "uninstall --purge" "$setup" uninstall --purge
           chkn "...the service is gone" sc.exe query VoidCoreDaemon
           chkn "...the program directory is gone" test -d "$bin"
           chkn "...the data directory is gone" test -d /c/ProgramData/VoidCore
           chkn "...the shortcut is gone" test -f '/c/ProgramData/Microsoft/Windows/Start Menu/Programs/VoidCore/VoidCore.lnk'
+          chkn "...the hosts file lost the VoidCore block" grep -q blocked.example "$hostsf"
+          chk  "...and kept the person's own hosts line" grep -q keepme.example "$hostsf"
+          chk  "...Chrome, Edge and Brave: VoidCore's values and lists are gone" psq 'foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { $p="HKLM:\SOFTWARE\Policies\$b"; $n=(Get-ItemProperty $p).PSObject.Properties.Name; foreach ($v in "IncognitoModeAvailability","DnsOverHttpsMode","DnsOverHttpsTemplates") { if ($n -contains $v) { Write-Host "$b still has $v"; exit 1 } }; foreach ($s in "URLBlocklist","URLAllowlist","ExtensionInstallBlocklist","ExtensionInstallAllowlist") { if (Test-Path "$p\$s") { Write-Host "$b still has $s"; exit 1 } } }; exit 0'
+          chk  "...and a policy of the person's own (HomepageLocation) is still there" psq 'foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { if ((Get-ItemProperty "HKLM:\SOFTWARE\Policies\$b").HomepageLocation -ne "https://example.org") { exit 1 } }; exit 0'
+          chkn "...VoidCore's firewall rule is gone" psq 'if (Get-NetFirewallRule -DisplayName vcundo-ours -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }'
+          chk  "...a rule of another group is untouched" psq 'if (Get-NetFirewallRule -DisplayName vcundo-foreign -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }'
+          chkn "...the administrator the window had granted is taken out again" bash -c "net localgroup Administrators | grep -q vcundo"
+          net user vcundo /delete >> "$out" 2>&1 || true
+          psq 'Remove-NetFirewallRule -DisplayName vcundo-foreign -ErrorAction SilentlyContinue' >> "$out" 2>&1 || true
           cat "$out" >> "$log"
           echo "installer end to end: $ok checks ok; failed:${bad:- none}"
           rm -f "$out"
