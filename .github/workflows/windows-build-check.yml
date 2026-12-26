@@ -377,6 +377,57 @@ jobs:
           [ $bad -eq 0 ] || exit 1
           echo "laptop: installer built, $(wc -c < "$root/out/voidcore-setup-laptop.exe") bytes, sha256 $(sha256sum "$root/out/voidcore-setup-laptop.exe" | cut -c1-16), static C runtime ok"
 
+      - name: Does the exam laptop build leave the machine its internet? (quiet; only check names are shown)
+        if: ${{ inputs.laptop_build }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/build.log"; out="$RUNNER_TEMP/net.txt"; : > "$out"
+          setup="$RUNNER_TEMP/laptop/out/voidcore-setup-laptop.exe"
+          hostsf='/c/Windows/System32/drivers/etc/hosts'
+          ok=0; bad=""
+          chk()  { n="$1"; shift; if "$@" >> "$out" 2>&1; then ok=$((ok+1)); echo "ok   $n"; else bad="$bad [$n]"; echo "FAIL $n"; fi; }
+          chkn() { n="$1"; shift; if "$@" >> "$out" 2>&1; then bad="$bad [$n]"; echo "FAIL $n"; else ok=$((ok+1)); echo "ok   $n"; fi; }
+          psq() { powershell -NoProfile -NonInteractive -Command "$1"; }
+          edge='/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+          chrome='/c/Program Files/Google/Chrome/Application/chrome.exe'
+          # a real page load in a fresh profile, so nothing cached can answer
+          page() {
+            prof="$(mktemp -d "$RUNNER_TEMP/prof.XXXXXX")"
+            timeout 60 "$1" --headless=new --disable-gpu --no-first-run --user-data-dir="$(cygpath -w "$prof")" --dump-dom "${2:-https://example.com/}" > "$RUNNER_TEMP/page.html" 2>> "$out" || true
+            grep -q 'Example Domain' "$RUNNER_TEMP/page.html"
+          }
+          dnsstate() { psq '(Get-DnsClientServerAddress | Sort-Object InterfaceIndex,AddressFamily | ForEach-Object { "$($_.InterfaceIndex) $($_.AddressFamily) $($_.ServerAddresses -join ",")" }); (Get-NetFirewallProfile | ForEach-Object { "$($_.Name) $($_.Enabled) $($_.DefaultOutboundAction)" })' | tr -d '\r'; }
+          dnsstate > "$RUNNER_TEMP/before.txt"
+          chk  "before anything: Edge loads a page" page "$edge"
+          chk  "before anything: Chrome loads a page" page "$chrome"
+          # the old build's browser setting, on a network that does not let its resolver through
+          psq '$ErrorActionPreference="Stop"; foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { $p="HKLM:\SOFTWARE\Policies\$b"; New-Item -Path $p -Force | Out-Null; Set-ItemProperty $p DnsOverHttpsMode "secure"; Set-ItemProperty $p DnsOverHttpsTemplates "https://all.dns.mullvad.net/dns-query" }' >> "$out" 2>&1
+          cp "$hostsf" "$RUNNER_TEMP/hosts.before"
+          printf '\n127.0.0.1 all.dns.mullvad.net\n::1 all.dns.mullvad.net\n' >> "$hostsf"
+          chkn "the old setting with its resolver blocked: Edge loads nothing" page "$edge"
+          chkn "the old setting with its resolver blocked: Chrome loads nothing" page "$chrome"
+          chk  "...while the machine itself still resolves names" psq 'Resolve-DnsName example.com -Type A -ErrorAction Stop | Out-Null'
+          # the new build is installed over it, with that resolver still blocked
+          chk  "install, and the service runs" "$setup" install
+          sleep 45
+          chk  "status: the service is running" bash -c "'$setup' status | grep -q 'service: Running'"
+          chk  "the old browser DNS values are gone" psq 'foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { $n=(Get-ItemProperty "HKLM:\SOFTWARE\Policies\$b").PSObject.Properties.Name; if ($n -contains "DnsOverHttpsMode" -or $n -contains "DnsOverHttpsTemplates") { exit 1 } }; exit 0'
+          chk  "the service did its round (hosts block is there)" grep -q 'VOIDCORE SECURE FOCUS BLOCKLIST' "$hostsf"
+          dnsstate > "$RUNNER_TEMP/after.txt"
+          chk  "adapter DNS and firewall defaults are unchanged" diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt"
+          chkn "no VoidCoreAdmin account was made" net user VoidCoreAdmin
+          chk  "with the service running: Edge loads a page" page "$edge"
+          chk  "with the service running: Chrome loads a page" page "$chrome"
+          chk  "uninstall --purge" "$setup" uninstall --purge
+          chk  "after the uninstall: Edge loads a page" page "$edge"
+          cmd //c "citool --remove-policy {C72F4718-1C58-413C-8B83-D85F641CA156} < NUL" >> "$out" 2>&1 || true
+          cp "$RUNNER_TEMP/hosts.before" "$hostsf" || true
+          cat "$out" "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt" >> "$log" 2>/dev/null || true
+          rm -f "$out" "$RUNNER_TEMP/page.html" "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt"
+          echo "laptop build and the internet: $ok checks ok; failed:${bad:- none}"
+          [ -z "$bad" ]
+
       - name: Keep the built programs for a VM test (encrypted, one day)
         if: ${{ inputs.keep_binaries }}
         shell: bash
