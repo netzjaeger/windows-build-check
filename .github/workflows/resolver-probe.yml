@@ -1,0 +1,27 @@
+name: Resolver probe (temporary)
+# Does a public DNS-over-HTTPS service answer GitHub's runners, and with which HTTP status? No private source, no secret.
+on: workflow_dispatch
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: ${{ matrix.n > 7 && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          printf '\0\0\1\0\0\1\0\0\0\0\0\0\7example\3com\0\0\1\0\1' > q1
+          printf '\0\0\1\0\0\1\0\0\0\0\0\0\3api\6github\3com\0\0\1\0\1' > q2
+          for p in p0 p2 family no-ads-porn; do
+            for q in q1 q2; do
+              for agent in "VoidCore-Service/1.0" "curl/8"; do
+                r=$(curl -s -m 10 -A "$agent" -o body -w '%{http_code} v%{http_version}' --http1.1 -H 'Content-Type: application/dns-message' -H 'Accept: application/dns-message' --data-binary @$q "https://freedns.controld.com/$p")
+                echo "PROBE ${{ matrix.n }} $p $q agent=${agent%%/*} -> $r $(wc -c < body) bytes $( [ "${r:0:3}" = 200 ] || head -c 160 body | tr -cd '[:print:]')"
+              done
+            done
+          done
+          codes=""; for i in $(seq 1 30); do codes="$codes $(curl -s -m 10 -o body -w '%{http_code}' -H 'Content-Type: application/dns-message' --data-binary @q1 https://freedns.controld.com/family)"; done
+          echo "PROBE ${{ matrix.n }} 30 in a row: $(echo $codes | tr ' ' '\n' | sort | uniq -c | tr '\n' ' ')"
