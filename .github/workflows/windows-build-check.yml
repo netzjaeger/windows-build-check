@@ -241,7 +241,7 @@ jobs:
           for mode in off audit enforce off-exam audit-exam enforce-exam; do
             base="${mode%-exam}"
             root="$RUNNER_TEMP/wd-$mode"; rm -rf "$root"; mkdir -p "$root/repo" "$root/tmp"
-            cp -r "$vault/shared" "$vault/lists" "$vault/voidcore" "$root/repo/"
+            cp -r "$vault"/[a-z]* "$root/repo/"
             sed -i "s/^wdac = .*/wdac = $base/" "$root/repo/voidcore/config/policy.txt"
             grep -q "^wdac = $base\$" "$root/repo/voidcore/config/policy.txt" || { echo "wdac $mode: could not set it in policy.txt"; exit 1; }
             if [ "$base" != "$mode" ]; then
@@ -436,7 +436,7 @@ jobs:
         working-directory: code-src/voidcore
         run: |
           log="$RUNNER_TEMP/build.log"; root="$RUNNER_TEMP/enforced"; rm -rf "$root"; mkdir -p "$root/vault"
-          cp -r "$GITHUB_WORKSPACE/vault/shared" "$GITHUB_WORKSPACE/vault/voidcore" "$GITHUB_WORKSPACE/vault/lists" "$root/vault/"
+          cp -r "$GITHUB_WORKSPACE"/vault/[a-z]* "$root/vault/"
           sed -i 's/^mode = audit$/mode = enforce/' "$root/vault/voidcore/config/policy.txt"
           cfg="$root/config"
           python3 -I "$root/vault/shared/tools/export_voidcore.py" "$cfg" >> "$log" 2>&1 || { echo "enforced: export FAILED"; exit 1; }
