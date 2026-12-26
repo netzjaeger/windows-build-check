@@ -1,24 +1,40 @@
 name: Resolver probe (temporary)
-# Does a public DNS-over-HTTPS service answer GitHub's runners, and with which HTTP status? No private source, no secret.
+# Which HTTP status does the configured DNS-over-HTTPS address give for a few ordinary public names? The address is read from the private
+# build repo, masked and never printed; only status codes are shown.
 on: workflow_dispatch
 permissions: {}
 jobs:
   probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3]
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    environment: private-build
     timeout-minutes: 5
+    strategy:
+      matrix:
+        n: [1, 2]
     steps:
-      - shell: bash
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: netzjaeger/Secure-Armory
+          token: ${{ secrets.PRIVATE_READ_PAT }}
+          path: vault
+          sparse-checkout: voidcore/config
+          persist-credentials: false
+      - shell: python3 -I {0}
         run: |
-          printf '\0\0\1\0\0\1\0\0\0\0\0\0\7example\3com\0\0\1\0\1' > q
-          for h in freedns.controld.com family.freedns.controld.com p0.freedns.controld.com p2.freedns.controld.com no-ads-porn.freedns.controld.com dns.controld.com; do
-            echo "PROBE ${{ matrix.n }} dns $h: $(dig +short A $h | sort | tr '\n' ' ') | $(dig +short AAAA $h | sort | tr '\n' ' ')"
-          done
-          ask() { r=$(curl -s -m 10 -o body -w '%{http_code} %{remote_ip}' --http1.1 --resolve "$1:443:$2" -H 'Content-Type: application/dns-message' -H 'Accept: application/dns-message' --data-binary @q "https://$1$3"); echo "PROBE ${{ matrix.n }} host $1 at $2 path $3 -> $r exit $? $([ "${r:0:3}" = 200 ] || head -c 160 body | tr -cd '[:print:]')"; }
-          for ip in 76.76.2.11 76.76.10.11 76.76.2.22 76.76.2.0; do
-            for path in /p2 /family /no-ads-porn; do ask freedns.controld.com $ip $path; done
-            for h in family p2 no-ads-porn; do ask $h.freedns.controld.com $ip /dns-query; ask $h.freedns.controld.com $ip /; done
-          done
+          import collections, http.client, pathlib, struct, urllib.parse
+          url = next(l.split("=", 1)[1].strip() for l in pathlib.Path("vault/voidcore/config/policy.txt").read_text().splitlines() if l.startswith("doh_template"))
+          print("::add-mask::" + url); print("::add-mask::" + urllib.parse.urlsplit(url).path.strip("/"))
+          u = urllib.parse.urlsplit(url)
+          def q(name, t, edns):
+              m = struct.pack(">HHHHHH", 0, 0x0100, 1, 0, 0, 1 if edns else 0) + b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack(">HH", t, 1)
+              return m + (b"\0" + struct.pack(">HHIH", 41, 1232, 0, 0) if edns else b"")
+          def ask(body, path):
+              c = http.client.HTTPSConnection(u.hostname, 443, timeout=10)
+              c.request("POST", path, body, {"Content-Type": "application/dns-message", "Accept": "application/dns-message", "User-Agent": "VoidCore-Service/1.0"})
+              r = c.getresponse(); b = r.read(); c.close()
+              return f"{r.status}" + (f"/rcode{b[3] & 15}/{struct.unpack('>H', b[6:8])[0]}rr" if r.status == 200 else " " + b[:120].decode("latin1").replace("\n", " "))
+          names = ["example.com", "api.github.com", "github.com", "www.google.com", "forcesafesearch.google.com", "www.wikipedia.org", "windowsupdate.com", "settings-win.data.microsoft.com", "wpad.internal.cloudapp.net", "chat.signal.org", "localhost.localdomain"]
+          for name in names:
+              print("PROBE", "${{ matrix.n }}", name, "|", " | ".join(f"type{t}{'e' if e else ''} {ask(q(name, t, e), u.path)}" for t, e in ((1, 0), (28, 0), (65, 0), (1, 1))))
+          print("PROBE", "${{ matrix.n }}", "40 in a row", dict(collections.Counter(ask(q("api.github.com", 1, 0), u.path)[:3] for _ in range(40))))
