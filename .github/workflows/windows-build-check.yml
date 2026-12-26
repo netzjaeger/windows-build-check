@@ -167,7 +167,8 @@ jobs:
           chk  "...the account exists" net user VoidCoreAdmin
           chk  "...it is an administrator" bash -c "net localgroup Administrators | grep -q VoidCoreAdmin"
           chk  "...running it again is harmless" lock_yes
-          net user VoidCoreAdmin /delete >> "$out" 2>&1 || true
+          MSYS2_ARG_CONV_EXCL="*" net user VoidCoreAdmin /delete >> "$out" 2>&1 || true
+          chkn "...(clean-up) the keeper of this test is gone again" net user VoidCoreAdmin
           # --- what `uninstall` must take back: plant what the running service writes, keep a few things of the person's own ---
           psq() { powershell -NoProfile -NonInteractive -Command "$1"; }
           hostsf='/c/Windows/System32/drivers/etc/hosts'
