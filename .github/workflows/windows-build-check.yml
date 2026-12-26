@@ -56,7 +56,7 @@ jobs:
   build:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     environment: private-build
     env:
       LOG_KEY: ${{ secrets.LOG_KEY }}
@@ -428,6 +428,27 @@ jobs:
           rm -f "$out" "$RUNNER_TEMP/page.html" "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt"
           echo "laptop build and the internet: $ok checks ok; failed:${bad:- none}"
           [ -z "$bad" ]
+
+      - name: The laptop build with its firewall enforced, on this runner (quiet; only counts are shown)
+        if: ${{ inputs.laptop_build }}
+        timeout-minutes: 30
+        shell: bash
+        working-directory: code-src/voidcore
+        run: |
+          log="$RUNNER_TEMP/build.log"; root="$RUNNER_TEMP/enforced"; rm -rf "$root"; mkdir -p "$root/vault"
+          cp -r "$GITHUB_WORKSPACE/vault/shared" "$GITHUB_WORKSPACE/vault/voidcore" "$GITHUB_WORKSPACE/vault/lists" "$root/vault/"
+          sed -i 's/^mode = audit$/mode = enforce/' "$root/vault/voidcore/config/policy.txt"
+          cfg="$root/config"
+          python3 -I "$root/vault/shared/tools/export_voidcore.py" "$cfg" >> "$log" 2>&1 || { echo "enforced: export FAILED"; exit 1; }
+          cp "$RUNNER_TEMP/laptop/tmp/voidcore-config/wdac-policy.cip" "$cfg/"
+          VOIDCORE_CONFIG_DIR="$cfg" cargo build --locked --release -p voidcore-service -p voidcore-gui --target-dir target-laptop >> "$log" 2>&1 || { echo "enforced: build FAILED"; exit 1; }
+          cp target-laptop/release/voidcore-service.exe target-laptop/release/voidcore-gui.exe tools/installer-builder/payloads/
+          VOIDCORE_CONFIG_DIR="$cfg" cargo build --locked --release -p installer-builder --features bundled --target-dir target-laptop-setup >> "$log" 2>&1 || { echo "enforced: installer build FAILED"; exit 1; }
+          pwsh -NoProfile -File "$GITHUB_WORKSPACE/vault/.github/scripts/test_enforced_windows.ps1" -Setup "$(cygpath -w "$PWD/target-laptop-setup/release/voidcore-setup.exe")" -Spec "$(cygpath -w "$cfg/windows-policy.json")" > "$root/out.txt" 2>&1 && rc=0 || rc=$?
+          { echo "=== ENFORCED TEST ==="; cat "$root/out.txt"; } >> "$log"
+          echo "enforced: exit $rc, ok $(grep -c '^RESULT ok' "$root/out.txt"), failed $(grep -c '^RESULT FAIL' "$root/out.txt"), finished: $(grep -c '^SUMMARY' "$root/out.txt")"
+          rm -f "$root/out.txt"
+          exit $rc
 
       - name: Keep the built programs for a VM test (encrypted, one day)
         if: ${{ inputs.keep_binaries }}
