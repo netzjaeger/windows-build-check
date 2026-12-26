@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 5
     strategy:
       matrix:
-        n: [1, 2]
+        n: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -34,7 +34,41 @@ jobs:
               c.request("POST", path, body, {"Content-Type": "application/dns-message", "Accept": "application/dns-message", "User-Agent": "VoidCore-Service/1.0"})
               r = c.getresponse(); b = r.read(); c.close()
               return f"{r.status}" + (f"/rcode{b[3] & 15}/{struct.unpack('>H', b[6:8])[0]}rr" if r.status == 200 else " " + b[:120].decode("latin1").replace("\n", " "))
-          names = ["example.com", "api.github.com", "github.com", "www.google.com", "forcesafesearch.google.com", "www.wikipedia.org", "windowsupdate.com", "settings-win.data.microsoft.com", "wpad.internal.cloudapp.net", "chat.signal.org", "localhost.localdomain"]
-          for name in names:
-              print("PROBE", "${{ matrix.n }}", name, "|", " | ".join(f"type{t}{'e' if e else ''} {ask(q(name, t, e), u.path)}" for t, e in ((1, 0), (28, 0), (65, 0), (1, 1))))
-          print("PROBE", "${{ matrix.n }}", "40 in a row", dict(collections.Counter(ask(q("api.github.com", 1, 0), u.path)[:3] for _ in range(40))))
+          import concurrent.futures, time
+          tag = "PROBE ${{ matrix.n }}"
+          class Conn:
+              def __init__(s): s.c = None
+              def ask(s, body):
+                  if s.c is None: s.c = http.client.HTTPSConnection(u.hostname, 443, timeout=10)
+                  try:
+                      s.c.request("POST", u.path, body, {"Content-Type": "application/dns-message", "Accept": "application/dns-message", "User-Agent": "VoidCore-Service/1.0"})
+                      r = s.c.getresponse(); b = r.read()
+                      return r.status, b, r.will_close
+                  except Exception as e:
+                      s.c = None
+                      return type(e).__name__, b"", True
+          odd = [("wpad", 1), ("wpad.localdomain", 1), ("4.1.168.192.in-addr.arpa", 12), ("16.129.63.168.in-addr.arpa", 12), ("1.0.0.127.in-addr.arpa", 12), ("example.com", 255), ("example.com", 16),
+                 ("example.com", 6), ("example.com", 2), ("example.com", 33), ("_ldap._tcp.dc._msdcs.example.com", 33), ("version.bind", 16), ("local", 6), ("host.local", 1), ("isatap", 1), ("example.com", 252),
+                 ("_dns.resolver.arpa", 64), ("resolver.arpa", 64), ("dns.msftncsi.com", 1), ("config.edge.skype.com", 1), ("edge.microsoft.com", 65), ("msedge.api.cdp.microsoft.com", 1), ("v10.events.data.microsoft.com", 1),
+                 ("mobile.events.data.microsoft.com", 1), ("ctldl.windowsupdate.com", 1), ("a" * 60 + ".example.com", 1), ("optimizationguide-pa.googleapis.com", 1), ("clients2.google.com", 1), ("mtalk.google.com", 1), ("pornhub.com", 1), ("reddit.com", 1)]
+          for name, t in odd:
+              st, b, _ = Conn().ask(q(name, t, 0))
+              print(tag, "odd", name, t, st, f"rcode{b[3] & 15}" if st == 200 else b[:80])
+          common = ["example.com", "api.github.com", "www.wikipedia.org", "www.microsoft.com", "login.live.com", "www.google.com", "github.com", "brave.com"]
+          def lane(k, n, reuse, gap):
+              c, out = Conn(), collections.Counter()
+              for i in range(n):
+                  name = common[(i + k) % len(common)]; st, b, closing = c.ask(q(name, (1, 28, 65)[i % 3], 0)); out[st] += 1
+                  if st != 200:
+                      again = [Conn().ask(q(name, (1, 28, 65)[i % 3], 0))[0] for _ in range(3)]
+                      print(tag, "refused", name, (1, 28, 65)[i % 3], "request", i, "on this connection, status", st, "| asked again on new connections:", again)
+                  if not reuse or closing or st != 200: c = Conn()
+                  time.sleep(gap)
+              return out
+          for label, lanes, n, reuse, gap in (("one connection", 1, 120, True, 0), ("8 parallel, reused", 8, 30, True, 0), ("30 parallel, new each", 30, 6, False, 0), ("one, idle 6 s between", 1, 4, True, 6)):
+              with concurrent.futures.ThreadPoolExecutor(lanes) as ex:
+                  total = sum(ex.map(lambda k: lane(k, n, reuse, gap), range(lanes)), collections.Counter())
+              print(tag, label, dict(total))
+          m = bytearray(q("example.com", 1, 0))
+          for label, body in (("zero-length", b""), ("no question", bytes(m[:12])), ("update opcode", bytes([m[0], m[1], 0x28, 0]) + bytes(m[4:])), ("two questions", bytes(m[:5]) + b"\2" + bytes(m[6:]) + bytes(m[12:])), ("id not 0", b"\x12\x34" + bytes(m[2:])), ("no RD", bytes([0, 0, 0, 0]) + bytes(m[4:]))):
+              st, b, _ = Conn().ask(body); print(tag, "shape", label, st, b[:80] if st != 200 else "")
