@@ -199,6 +199,9 @@ jobs:
           chkn "...the administrator the window had granted is taken out again" bash -c "net localgroup Administrators | grep -q vcundo"
           MSYS2_ARG_CONV_EXCL="*" net user vcundo /delete >> "$out" 2>&1 || true
           psq 'Remove-NetFirewallRule -DisplayName vcundo-foreign -ErrorAction SilentlyContinue' >> "$out" 2>&1 || true
+          # the browsers' DNS settings of this test go too: Edge would ask a server that does not exist in the later steps
+          psq 'foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { Remove-ItemProperty "HKLM:\SOFTWARE\Policies\$b" -Name DnsOverHttpsMode,DnsOverHttpsTemplates -ErrorAction SilentlyContinue }; exit 0' >> "$out" 2>&1 || true
+          chk  "(clean-up) no browser DNS setting of this test is left" psq 'foreach ($b in "Google\Chrome","Microsoft\Edge","BraveSoftware\Brave") { $n=(Get-ItemProperty "HKLM:\SOFTWARE\Policies\$b").PSObject.Properties.Name; if ($n -contains "DnsOverHttpsMode" -or $n -contains "DnsOverHttpsTemplates") { exit 1 } }; exit 0'
           cat "$out" >> "$log"
           echo "installer end to end: $ok checks ok; failed:${bad:- none}"
           rm -f "$out"
